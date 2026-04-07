@@ -1,0 +1,369 @@
+/**
+ * Weather Service
+ * Integrates with Open-Meteo API (free, no key required)
+ * Provides weather data, forecasts, and air quality information
+ */
+
+import type {
+  WeatherData,
+  CurrentWeather,
+  DailyForecast,
+  HourlyForecast,
+  AirQualityData,
+  Location,
+  SearchResult,
+} from './types';
+
+const OPEN_METEO_API = 'https://api.open-meteo.com/v1';
+const GEOCODING_API = 'https://geocoding-api.open-meteo.com/v1';
+
+/**
+ * Weather condition code mapping to descriptions and icons
+ */
+const WEATHER_CODES: Record<number, { description: string; icon: string }> = {
+  0: { description: 'Clear sky', icon: '☀️' },
+  1: { description: 'Mainly clear', icon: '🌤️' },
+  2: { description: 'Partly cloudy', icon: '⛅' },
+  3: { description: 'Overcast', icon: '☁️' },
+  45: { description: 'Foggy', icon: '🌫️' },
+  48: { description: 'Depositing rime fog', icon: '🌫️' },
+  51: { description: 'Light drizzle', icon: '🌧️' },
+  53: { description: 'Moderate drizzle', icon: '🌧️' },
+  55: { description: 'Dense drizzle', icon: '🌧️' },
+  61: { description: 'Slight rain', icon: '🌧️' },
+  63: { description: 'Moderate rain', icon: '🌧️' },
+  65: { description: 'Heavy rain', icon: '⛈️' },
+  71: { description: 'Slight snow', icon: '❄️' },
+  73: { description: 'Moderate snow', icon: '❄️' },
+  75: { description: 'Heavy snow', icon: '❄️' },
+  77: { description: 'Snow grains', icon: '❄️' },
+  80: { description: 'Slight rain showers', icon: '🌧️' },
+  81: { description: 'Moderate rain showers', icon: '⛈️' },
+  82: { description: 'Violent rain showers', icon: '⛈️' },
+  85: { description: 'Slight snow showers', icon: '❄️' },
+  86: { description: 'Heavy snow showers', icon: '❄️' },
+  95: { description: 'Thunderstorm', icon: '⛈️' },
+  96: { description: 'Thunderstorm with slight hail', icon: '⛈️' },
+  99: { description: 'Thunderstorm with heavy hail', icon: '⛈️' },
+};
+
+/**
+ * Get current weather and forecast data
+ */
+export async function getWeatherData(
+  lat: number,
+  lon: number
+): Promise<WeatherData> {
+  try {
+    // Get location info
+    const locationData = await getLocationInfo(lat, lon);
+
+    // Fetch weather data
+    const weatherUrl = new URL(`${OPEN_METEO_API}/forecast`);
+    weatherUrl.searchParams.append('latitude', lat.toString());
+    weatherUrl.searchParams.append('longitude', lon.toString());
+    weatherUrl.searchParams.append('current', 'temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,wind_direction_10m,weather_code,cloud_cover,pressure_msl,visibility,dew_point_2m,uv_index');
+    weatherUrl.searchParams.append('hourly', 'temperature_2m,weather_code,precipitation,relative_humidity_2m,wind_speed_10m,apparent_temperature');
+    weatherUrl.searchParams.append('daily', 'weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_sum,relative_humidity_2m_max,wind_speed_10m_max,uv_index_max');
+    weatherUrl.searchParams.append('timezone', 'auto');
+    weatherUrl.searchParams.append('forecast_days', '7');
+
+    const response = await fetch(weatherUrl.toString());
+    if (!response.ok) throw new Error('Weather API error');
+
+    const data = await response.json();
+
+    // Parse current weather
+    const current = parseCurrent(data.current);
+
+    // Parse hourly forecast
+    const hourly = parseHourly(data.hourly);
+
+    // Parse daily forecast
+    const daily = parseDaily(data.daily);
+
+    // Get air quality data
+    const aqi = await getAirQuality(lat, lon);
+
+    return {
+      current,
+      forecast: { daily },
+      hourly,
+      location: locationData,
+      aqi,
+    };
+  } catch (error) {
+    console.error('Error fetching weather data:', error);
+    throw error;
+  }
+}
+
+/**
+ * Parse current weather data
+ */
+function parseCurrent(current: any): CurrentWeather {
+  const code = current.weather_code;
+  const weatherInfo = WEATHER_CODES[code] || { description: 'Unknown', icon: '🌡️' };
+
+  return {
+    temp: Math.round(current.temperature_2m),
+    feelsLike: Math.round(current.apparent_temperature),
+    condition: weatherInfo.description,
+    conditionCode: code,
+    icon: weatherInfo.icon,
+    humidity: current.relative_humidity_2m,
+    windSpeed: Math.round(current.wind_speed_10m * 10) / 10,
+    windDirection: current.wind_direction_10m,
+    visibility: Math.round(current.visibility / 1000),
+    pressure: current.pressure_msl,
+    dewPoint: Math.round(current.dew_point_2m),
+    uvIndex: current.uv_index,
+    cloudCover: current.cloud_cover,
+  };
+}
+
+/**
+ * Parse hourly forecast data
+ */
+function parseHourly(hourly: any): HourlyForecast[] {
+  const forecasts: HourlyForecast[] = [];
+  const now = new Date();
+  const currentHour = now.getHours();
+
+  // Get next 24 hours
+  for (let i = 0; i < 24; i++) {
+    const hour = (currentHour + i) % 24;
+    const code = hourly.weather_code[i];
+    const weatherInfo = WEATHER_CODES[code] || { description: 'Unknown', icon: '🌡️' };
+
+    const time = new Date(now);
+    time.setHours(currentHour + i);
+
+    forecasts.push({
+      time: time.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true }),
+      temp: Math.round(hourly.temperature_2m[i]),
+      condition: weatherInfo.description,
+      conditionCode: code,
+      icon: weatherInfo.icon,
+      precipitation: hourly.precipitation[i] || 0,
+      humidity: hourly.relative_humidity_2m[i],
+      windSpeed: Math.round(hourly.wind_speed_10m[i] * 10) / 10,
+      feelsLike: Math.round(hourly.apparent_temperature[i]),
+    });
+  }
+
+  return forecasts;
+}
+
+/**
+ * Parse daily forecast data
+ */
+function parseDaily(daily: any): DailyForecast[] {
+  const forecasts: DailyForecast[] = [];
+
+  for (let i = 0; i < daily.time.length; i++) {
+    const code = daily.weather_code[i];
+    const weatherInfo = WEATHER_CODES[code] || { description: 'Unknown', icon: '🌡️' };
+
+    forecasts.push({
+      date: new Date(daily.time[i]).toLocaleDateString('en-US', {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+      }),
+      tempHigh: Math.round(daily.temperature_2m_max[i]),
+      tempLow: Math.round(daily.temperature_2m_min[i]),
+      condition: weatherInfo.description,
+      conditionCode: code,
+      icon: weatherInfo.icon,
+      precipitation: daily.precipitation_sum[i] || 0,
+      humidity: daily.relative_humidity_2m_max[i],
+      windSpeed: Math.round(daily.wind_speed_10m_max[i] * 10) / 10,
+      uvIndex: daily.uv_index_max[i],
+      sunrise: new Date(daily.sunrise[i]).toLocaleTimeString('en-US', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      }),
+      sunset: new Date(daily.sunset[i]).toLocaleTimeString('en-US', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      }),
+    });
+  }
+
+  return forecasts;
+}
+
+/**
+ * Get air quality data
+ */
+export async function getAirQuality(lat: number, lon: number): Promise<AirQualityData | undefined> {
+  try {
+    const url = new URL(`${OPEN_METEO_API}/air-quality`);
+    url.searchParams.append('latitude', lat.toString());
+    url.searchParams.append('longitude', lon.toString());
+    url.searchParams.append('current', 'us_aqi,pm2_5,pm10,ozone,nitrogen_dioxide,sulphur_dioxide,carbon_monoxide');
+
+    const response = await fetch(url.toString());
+    if (!response.ok) return undefined;
+
+    const data = await response.json();
+    const current = data.current;
+
+    // Map US AQI to levels
+    const aqi = Math.round(current.us_aqi);
+    let aqiLevel: 'Good' | 'Fair' | 'Moderate' | 'Poor' | 'Very Poor' = 'Good';
+
+    if (aqi > 300) aqiLevel = 'Very Poor';
+    else if (aqi > 200) aqiLevel = 'Poor';
+    else if (aqi > 150) aqiLevel = 'Moderate';
+    else if (aqi > 50) aqiLevel = 'Fair';
+
+    return {
+      aqi,
+      aqiLevel,
+      pm25: Math.round(current.pm2_5 * 10) / 10,
+      pm10: Math.round(current.pm10 * 10) / 10,
+      o3: Math.round(current.ozone * 10) / 10,
+      no2: Math.round(current.nitrogen_dioxide * 10) / 10,
+      so2: Math.round(current.sulphur_dioxide * 10) / 10,
+      co: Math.round(current.carbon_monoxide * 10) / 10,
+    };
+  } catch (error) {
+    console.error('Error fetching air quality data:', error);
+    return undefined;
+  }
+}
+
+/**
+ * Search for locations by name
+ */
+export async function searchLocations(query: string): Promise<SearchResult[]> {
+  if (!query || query.length < 2) return [];
+
+  try {
+    const url = new URL(`${GEOCODING_API}/search`);
+    url.searchParams.append('name', query);
+    url.searchParams.append('count', '10');
+    url.searchParams.append('language', 'en');
+    url.searchParams.append('format', 'json');
+
+    const response = await fetch(url.toString());
+    if (!response.ok) return [];
+
+    const data = await response.json();
+
+    if (!data.results) return [];
+
+    return data.results.map((result: any, index: number) => ({
+      id: `${result.latitude}-${result.longitude}-${index}`,
+      name: result.name,
+      region: result.admin1 || '',
+      country: result.country || '',
+      lat: result.latitude,
+      lon: result.longitude,
+    }));
+  } catch (error) {
+    console.error('Error searching locations:', error);
+    return [];
+  }
+}
+
+/**
+ * Get location info from coordinates
+ */
+export async function getLocationInfo(lat: number, lon: number): Promise<Location> {
+  try {
+    const url = new URL(`${GEOCODING_API}/reverse`);
+    url.searchParams.append('latitude', lat.toString());
+    url.searchParams.append('longitude', lon.toString());
+    url.searchParams.append('language', 'en');
+
+    const response = await fetch(url.toString());
+    if (!response.ok) {
+      return {
+        name: 'Unknown Location',
+        region: '',
+        country: '',
+        lat,
+        lon,
+        timezone: 'UTC',
+        localtime: new Date().toISOString(),
+      };
+    }
+
+    const data = await response.json();
+    const result = data.results[0];
+
+    return {
+      name: result.name,
+      region: result.admin1 || '',
+      country: result.country || '',
+      lat,
+      lon,
+      timezone: result.timezone || 'UTC',
+      localtime: new Date().toISOString(),
+    };
+  } catch (error) {
+    console.error('Error getting location info:', error);
+    return {
+      name: 'Unknown Location',
+      region: '',
+      country: '',
+      lat,
+      lon,
+      timezone: 'UTC',
+      localtime: new Date().toISOString(),
+    };
+  }
+}
+
+/**
+ * Get user's current location using Geolocation API
+ */
+export function getCurrentLocation(): Promise<{ lat: number; lon: number }> {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) {
+      reject(new Error('Geolocation not supported'));
+      return;
+    }
+
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        resolve({
+          lat: position.coords.latitude,
+          lon: position.coords.longitude,
+        });
+      },
+      (error) => {
+        reject(error);
+      }
+    );
+  });
+}
+
+/**
+ * Convert temperature between Celsius and Fahrenheit
+ */
+export function convertTemp(celsius: number, toFahrenheit: boolean): number {
+  if (toFahrenheit) {
+    return Math.round((celsius * 9) / 5 + 32);
+  }
+  return celsius;
+}
+
+/**
+ * Convert wind speed
+ */
+export function convertWindSpeed(kmh: number, unit: 'kmh' | 'mph' | 'ms'): number {
+  switch (unit) {
+    case 'mph':
+      return Math.round((kmh * 0.621371) * 10) / 10;
+    case 'ms':
+      return Math.round((kmh / 3.6) * 10) / 10;
+    default:
+      return kmh;
+  }
+}
